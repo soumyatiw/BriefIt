@@ -15,20 +15,6 @@ The system ingests raw RSS news feeds, uses **DBSCAN** and **FastEmbed (MiniLM)*
 
 ---
 
-## Team Information
-**Team Name:** Tarang | Team No. 68  
-**Project Track:** Agentic AI Systems Development  
-**Institution:** Indira Gandhi Delhi Technical University for Women (IGDTUW)  
-
-**Team Members:**
-- Soumya Tiwari (Leader)
-- Jiya Sachan
-- Anushka
-- Bhavya Garg
-- Saniya Khoba
-
----
-
 ## System Architecture
 
 1. **Ingestion:** Scrapes live RSS feeds (The Hindu, Livemint, etc.).
