@@ -3,6 +3,7 @@ import { useEffect, useState, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { LogOut, Bookmark, RefreshCw, ChevronDown, AlertTriangle, Inbox, ArrowUp } from "lucide-react";
 import client from "../api/client";
+import { cachedFeed, rememberFeed, requestFeed } from "../api/feed";
 import SummaryCard, { StoryPreview } from "../components/SummaryCard";
 import LanguageToggle from "../components/LanguageToggle";
 import SearchBar from "../components/SearchBar";
@@ -38,47 +39,55 @@ export default function FeedPage() {
   const navigate = useNavigate();
 
   // ── Full feed load (replaces current list) ──────────────────────────────────
-  const fetchFeed = useCallback(async (resetOffset = true) => {
+  const cacheKey = `briefit:feed:${lang}:${category}`;
+  const [refreshing, setRefreshing] = useState(false);
+  const fetchFeed = useCallback(async () => {
     const request = ++generation.current;
+    const current = () => request === generation.current;
+    const cached = cachedFeed(cacheKey);
+    setStories(cached?.stories ?? []);
+    setTotal(cached?.total ?? 0);
+    setOffset(cached?.stories.length ?? 0);
+    setHasMore(false);
+    setLoading(!cached);
+    setRefreshing(true);
     setLoadingMore(false);
-    const nextOffset = resetOffset ? 0 : offset;
-    if (resetOffset) {
-      setLoading(true);
-      setError(null);
-      setSearchMode(false);
-      setSearchQuery("");
-      setNewCount(0);
-    }
+    setError(null);
+    setSearchMode(false);
+    setSearchQuery("");
+    setNewCount(0);
     try {
-      const params: Record<string, string | number> = { lang, offset: nextOffset, limit: PAGE_SIZE };
+      const params: Record<string, string | number> = { lang, offset: 0, limit: PAGE_SIZE };
       if (category !== "all") params.category = category;
-      const res = await client.get("/feed", { params });
-      if (request !== generation.current) return;
-      const data = res.data;
-      if (resetOffset) {
-        setStories(data.stories);
-        setOffset(PAGE_SIZE);
-      }
+      const data = await requestFeed(params, current);
+      if (!current()) return;
+      rememberFeed(cacheKey, data);
+      setStories(data.stories);
+      setOffset(data.stories.length);
       setHasMore(data.has_more);
       setTotal(data.total);
     } catch {
-      if (request !== generation.current) return;
-      setError("Couldn't load the feed. Please try again.");
+      if (current()) setError(cached
+        ? "Showing the last loaded stories. The feed couldn’t refresh."
+        : "The news service isn’t responding. Please try again.");
     } finally {
-      if (request === generation.current) setLoading(false);
+      if (current()) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, [lang, category, offset]);
+  }, [lang, category, cacheKey]);
 
   // ── Load more (appends to list) ─────────────────────────────────────────────
   async function loadMore() {
     const request = generation.current;
+    setError(null);
     setLoadingMore(true);
     try {
       const params: Record<string, string | number> = { lang, offset, limit: PAGE_SIZE };
       if (category !== "all") params.category = category;
-      const res = await client.get("/feed", { params });
+      const data = await requestFeed(params, () => request === generation.current);
       if (request !== generation.current) return;
-      const data = res.data;
       setStories((prev) => {
         const existingIds = new Set(prev.map((s) => s.id));
         const fresh = data.stories.filter((s: StoryPreview) => !existingIds.has(s.id));
@@ -97,31 +106,40 @@ export default function FeedPage() {
 
   // ── Silent poll — picks up stories newly finished by the pipeline ────────────
   const silentPoll = useCallback(async () => {
-    if (searchMode || loading) return;
+    if (searchMode || refreshing || loadingMore) return;
     const request = generation.current;
     try {
       const params: Record<string, string> = { lang, limit: String(PAGE_SIZE), offset: "0" };
       if (category !== "all") params.category = category;
-      const res = await client.get("/feed", { params });
+      const data = await requestFeed(params, () => request === generation.current, false);
       if (request !== generation.current) return;
-      const changed = res.data.stories.some((item: StoryPreview, index: number) => {
+      const changed = data.stories.some((item: StoryPreview, index: number) => {
         const previous = stories[index];
         return item.id !== previous?.id || item.published_at !== previous.published_at ||
           item.summary !== previous.summary;
       });
-      if (changed || res.data.total !== total) {
-        if (window.scrollY < 80 && offset <= PAGE_SIZE) fetchFeed(true);
-        else setNewCount(Math.max(1, res.data.total - total));
+      rememberFeed(cacheKey, data);
+      if (changed || data.total !== total || (error && !hasMore)) {
+        if ((window.scrollY < 80 && offset <= PAGE_SIZE) || (error && !hasMore)) {
+          setStories(data.stories);
+          setTotal(data.total);
+          setOffset(data.stories.length);
+          setHasMore(data.has_more);
+          setError(null);
+          setNewCount(0);
+        }
+        else setNewCount(Math.max(1, data.total - total));
       }
     } catch {
       // silent — don't disrupt the user
     }
-  }, [lang, category, searchMode, total, stories, loading, offset, fetchFeed]);
+  }, [lang, category, searchMode, total, stories, refreshing, loadingMore, offset, error, hasMore, cacheKey]);
 
   // ── Effects ──────────────────────────────────────────────────────────────────
   useEffect(() => {
     if (searchMode && searchQuery) handleSearch(searchQuery);
-    else fetchFeed(true);
+    else fetchFeed();
+    return () => { generation.current++; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lang, category]);
 
@@ -134,11 +152,14 @@ export default function FeedPage() {
 
   // ── Search ───────────────────────────────────────────────────────────────────
   async function handleSearch(query: string) {
-    if (!query) { fetchFeed(true); return; }
+    if (!query) { fetchFeed(); return; }
     setLoading(true);
     setError(null);
     const request = ++generation.current;
     setLoadingMore(false);
+    setRefreshing(false);
+    setStories([]);
+    setHasMore(false);
     setSearchMode(true);
     setSearchQuery(query);
     setNewCount(0);
@@ -231,7 +252,7 @@ export default function FeedPage() {
       {/* ── New stories banner ── */}
       {newCount > 0 && !searchMode && (
         <button
-          onClick={() => fetchFeed(true)}
+          onClick={() => fetchFeed()}
           className="w-full mb-4 py-2.5 rounded-xl bg-ocean/10 border border-ocean/30 text-ocean text-sm font-semibold hover:bg-ocean/20 transition-all flex items-center justify-center gap-2"
         >
           <ArrowUp size={14} /> Feed updated — tap to refresh
@@ -246,12 +267,19 @@ export default function FeedPage() {
             <span className="text-teal ml-1">({stories.length} found)</span>
           </p>
           <button
-            onClick={() => fetchFeed(true)}
+            onClick={() => fetchFeed()}
             className="text-xs font-semibold text-ocean bg-white/70 border border-ocean/20 px-3 py-1 rounded-lg hover:bg-teallt/20 transition"
           >
             ← Back to feed
           </button>
         </div>
+      )}
+
+      {refreshing && (
+        <p role="status" className="flex items-center gap-2 mb-4 text-sm text-ocean">
+          <RefreshCw size={15} className="animate-spin" />
+          {loading ? "Connecting to the news service…" : "Checking for newer stories…"}
+        </p>
       )}
 
       {/* ── Loading skeletons ── */}
@@ -277,9 +305,13 @@ export default function FeedPage() {
 
       {/* ── Error ── */}
       {!loading && error && (
-        <div className="flex items-center gap-3 bg-red-50 border border-red-200 rounded-2xl px-5 py-4">
+        <div role="alert" className="mb-4 flex flex-wrap items-center gap-3 bg-white/80 border border-teal/30 rounded-2xl px-5 py-4">
           <AlertTriangle size={20} className="text-red-500 flex-shrink-0" />
-          <p className="text-red-700 text-sm">{error}</p>
+          <p className="flex-1 text-ocean text-sm">{error}</p>
+          <button className="rounded-xl bg-ocean px-4 py-2 text-sm text-white font-semibold"
+            onClick={() => searchMode ? handleSearch(searchQuery) : hasMore ? loadMore() : fetchFeed()}>
+            Retry
+          </button>
         </div>
       )}
 
@@ -299,7 +331,7 @@ export default function FeedPage() {
       )}
 
       {/* ── Story grid ── */}
-      {!loading && !error && stories.length > 0 && (
+      {!loading && stories.length > 0 && (
         <>
           <div className="flex items-center justify-between mb-4">
             <p className="text-xs text-teal font-medium uppercase tracking-widest">
@@ -348,7 +380,7 @@ export default function FeedPage() {
           )}
 
           {/* ── End of list ── */}
-          {!searchMode && !hasMore && stories.length > 0 && (
+          {!searchMode && !refreshing && !error && !hasMore && stories.length > 0 && (
             <p className="text-center text-xs text-teal/60 mt-8 pb-4">
               You've seen all {total} available stories.
               The pipeline adds more every hour.

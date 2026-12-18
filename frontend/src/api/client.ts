@@ -7,7 +7,8 @@ const client = axios.create({
 // Attach the JWT from localStorage on every request
 client.interceptors.request.use((config) => {
   const token = localStorage.getItem("briefit_token");
-  if (token) {
+  // The feed is public. Avoid an extra CORS preflight during API startup.
+  if (token && config.url !== "/feed") {
     config.headers.Authorization = `Bearer ${token}`;
   }
   return config;
