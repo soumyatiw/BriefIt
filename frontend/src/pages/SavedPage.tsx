@@ -13,7 +13,7 @@ export default function SavedPage() {
   const [tab, setTab]         = useState<Tab>("like");
   const [stories, setStories] = useState<StoryPreview[]>([]);
   const [loading, setLoading] = useState(true);
-  const [lang, setLang]                = useLanguage();
+  const [lang, setLang]       = useLanguage();
 
   useEffect(() => {
     let active = true;
@@ -54,26 +54,27 @@ export default function SavedPage() {
         </button>
       </header>
 
-      <LanguageToggle value={lang} onChange={setLang} />
-
-      {/* Tab bar */}
-      <div className="flex gap-2 mb-6">
-        {tabs.map((t) => (
-          <button
-            key={t.key}
-            onClick={() => setTab(t.key)}
-            className={`flex items-center gap-2 px-5 py-2.5 rounded-xl font-semibold text-sm transition-all ${
-              tab === t.key
-                ? t.key === "like"
-                  ? "bg-rose-500 text-white shadow-md shadow-rose-500/20"
-                  : "bg-ocean text-white shadow-md shadow-ocean/20"
-                : "bg-white/60 border border-teal/30 text-ocean hover:border-ocean"
-            }`}
-          >
-            {t.icon}
-            {t.label}
-          </button>
-        ))}
+      <div className="mb-6 flex flex-col items-start gap-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex w-full gap-2 sm:w-auto">
+          {tabs.map((t) => (
+            <button
+              key={t.key}
+              aria-pressed={tab === t.key}
+              onClick={() => setTab(t.key)}
+              className={`flex flex-1 sm:flex-none items-center justify-center gap-2 px-3 sm:px-5 py-2.5 border rounded-xl font-semibold text-sm transition-all ${
+                tab === t.key
+                  ? t.key === "like"
+                    ? "bg-rose-500 border-transparent text-white shadow-md shadow-rose-500/20"
+                    : "bg-ocean border-transparent text-white shadow-md shadow-ocean/20"
+                  : "bg-white/60 border-teal/30 text-ocean hover:border-ocean"
+              }`}
+            >
+              {t.icon}
+              {t.label}
+            </button>
+          ))}
+        </div>
+        <LanguageToggle value={lang} onChange={setLang} />
       </div>
 
       {/* Section title */}
