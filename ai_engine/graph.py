@@ -13,11 +13,6 @@ from ai_engine.nodes.translate_node import translate_node
 from ai_engine.nodes.persist_node import persist_node
 
 
-def has_new_articles(state: PipelineState) -> str:
-    """Short-circuit to END if clean_node found no genuinely new articles."""
-    return "embed" if len(state.get("clean_articles", [])) > 0 else END
-
-
 def build_graph() -> StateGraph:
     graph = StateGraph(PipelineState)
 
@@ -32,7 +27,8 @@ def build_graph() -> StateGraph:
 
     graph.set_entry_point("ingest")
     graph.add_edge("ingest", "clean")
-    graph.add_conditional_edges("clean", has_new_articles, {"embed": "embed", END: END})
+    # Empty batches still need to retry pending clusters, summaries and translations.
+    graph.add_edge("clean", "embed")
     graph.add_edge("embed", "dedup_cluster")
     graph.add_edge("dedup_cluster", "sentiment")
     graph.add_edge("sentiment", "summarize")

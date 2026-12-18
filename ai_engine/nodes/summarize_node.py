@@ -13,6 +13,7 @@ from ai_engine.state import PipelineState
 
 logger = logging.getLogger("briefit.summarize_node")
 
+EXCERPT = "Source excerpt: "
 REQUEST_INTERVAL = 3.0          # seconds between Groq calls — stays within free-tier rate limit
 MAX_CONSECUTIVE_FAILURES = 3    # stop early if quota is clearly exhausted
 BATCH_SIZE = 20                 # stories to summarize per pipeline run (≈40 LLM calls/hr)
@@ -28,7 +29,7 @@ def summarize_node(state: PipelineState) -> dict:
     try:
         stories_with_en_summary = {
             row[0]
-            for row in db.query(Summary.story_id).filter(Summary.language == "en").all()
+            for row in db.query(Summary.story_id).filter(Summary.language == "en", ~Summary.text.startswith(EXCERPT)).all()
         }
 
         # Order by the most recent article date so newest news is always summarized first.
@@ -41,7 +42,7 @@ def summarize_node(state: PipelineState) -> dict:
         )
         pending = (
             db.query(Story)
-            .outerjoin(latest_pub_subq, latest_pub_subq.c.story_id == Story.id)
+            .join(latest_pub_subq, latest_pub_subq.c.story_id == Story.id)
             .filter(Story.id.notin_(stories_with_en_summary))
             .order_by(latest_pub_subq.c.latest.desc().nullslast())
             .limit(BATCH_SIZE)
@@ -62,7 +63,7 @@ def summarize_node(state: PipelineState) -> dict:
                 .filter(story_articles.c.story_id == story.id)
                 .all()
             ]
-            members = db.query(Article).filter(Article.id.in_(member_ids)).all()
+            members = db.query(Article).filter(Article.id.in_(member_ids)).order_by(Article.published_at.desc().nullslast()).all()
             snippets = [
                 f"{a.title}. {(a.clean_text or '')[:MAX_SNIPPET_CHARS]}" for a in members
             ]
@@ -70,34 +71,34 @@ def summarize_node(state: PipelineState) -> dict:
                 logger.warning("story_id=%d has no article snippets, skipping", story.id)
                 continue
 
-            summary_text = summarize(snippets)
-            time.sleep(REQUEST_INTERVAL)
+            previous = db.query(Summary).filter_by(story_id=story.id, language="en").first()
+            summary_text = None
+            simplified_text = None
+            if consecutive_failures < MAX_CONSECUTIVE_FAILURES:
+                summary_text = summarize(snippets)
+                time.sleep(REQUEST_INTERVAL)
 
-            if summary_text is None:
+            if not summary_text:
                 failed += 1
                 consecutive_failures += 1
-                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                    logger.warning(
-                        "summarize_node: %d consecutive failures — quota likely exhausted. "
-                        "Stopping early; remaining stories retry next run.",
-                        consecutive_failures,
-                    )
-                    break
-                continue
+                if previous:
+                    continue
+                summary_text = EXCERPT + (members[0].clean_text or members[0].title)[:500]
+            else:
+                consecutive_failures = 0
+                simplified_text = simplify(summary_text)
+                time.sleep(REQUEST_INTERVAL)
+                summarized += 1
 
-            consecutive_failures = 0
-            simplified_text = simplify(summary_text)
-            time.sleep(REQUEST_INTERVAL)
-
-            db.add(
-                Summary(
-                    story_id=story.id,
-                    language="en",
-                    text=summary_text,
-                    simplified_text=simplified_text,
-                )
-            )
-            summarized += 1
+            if previous:
+                # A generated summary replaces the excerpt and its translations.
+                db.query(Summary).filter(Summary.story_id == story.id,
+                                         Summary.language != "en").delete()
+                previous.text = summary_text
+                previous.simplified_text = simplified_text
+            else:
+                db.add(Summary(story_id=story.id, language="en", text=summary_text,
+                               simplified_text=simplified_text))
             db.commit()
             logger.info("story_id=%d summarized (%d words)", story.id, len(summary_text.split()))
 

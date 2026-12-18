@@ -19,8 +19,8 @@ services:
       - key: GROQ_API_KEY_SUMMARIZE
         sync: false           
       - key: GROQ_MODEL_SENTIMENT
-        value: llama-3.1-8b-instant
+        value: openai/gpt-oss-20b
       - key: GROQ_MODEL_SUMMARIZE
-        value: llama-3.1-8b-instant
+        value: openai/gpt-oss-20b
       - key: ALLOWED_ORIGINS
         sync: false           

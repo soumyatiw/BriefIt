@@ -1,3 +1,4 @@
+import { useLanguage } from "../useLanguage";
 import { useEffect, useState, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { LogOut, Bookmark, RefreshCw, ChevronDown, AlertTriangle, Inbox, ArrowUp } from "lucide-react";
@@ -21,7 +22,7 @@ const POLL_MS   = 60_000;  // re-check for newly summarized stories every 60s
 
 export default function FeedPage() {
   const [stories, setStories]     = useState<StoryPreview[]>([]);
-  const [lang, setLang]           = useState("en");
+  const [lang, setLang]           = useLanguage();
   const [category, setCategory]   = useState("all");
   const [loading, setLoading]     = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -32,11 +33,14 @@ export default function FeedPage() {
   const [hasMore, setHasMore]     = useState(false);
   const [total, setTotal]         = useState(0);
   const [newCount, setNewCount]   = useState(0);   // stories added since last full load
+  const generation = useRef(0);
   const pollTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const navigate = useNavigate();
 
   // ── Full feed load (replaces current list) ──────────────────────────────────
   const fetchFeed = useCallback(async (resetOffset = true) => {
+    const request = ++generation.current;
+    setLoadingMore(false);
     const nextOffset = resetOffset ? 0 : offset;
     if (resetOffset) {
       setLoading(true);
@@ -49,6 +53,7 @@ export default function FeedPage() {
       const params: Record<string, string | number> = { lang, offset: nextOffset, limit: PAGE_SIZE };
       if (category !== "all") params.category = category;
       const res = await client.get("/feed", { params });
+      if (request !== generation.current) return;
       const data = res.data;
       if (resetOffset) {
         setStories(data.stories);
@@ -57,19 +62,22 @@ export default function FeedPage() {
       setHasMore(data.has_more);
       setTotal(data.total);
     } catch {
+      if (request !== generation.current) return;
       setError("Couldn't load the feed. Please try again.");
     } finally {
-      setLoading(false);
+      if (request === generation.current) setLoading(false);
     }
   }, [lang, category, offset]);
 
   // ── Load more (appends to list) ─────────────────────────────────────────────
   async function loadMore() {
+    const request = generation.current;
     setLoadingMore(true);
     try {
       const params: Record<string, string | number> = { lang, offset, limit: PAGE_SIZE };
       if (category !== "all") params.category = category;
       const res = await client.get("/feed", { params });
+      if (request !== generation.current) return;
       const data = res.data;
       setStories((prev) => {
         const existingIds = new Set(prev.map((s) => s.id));
@@ -80,31 +88,40 @@ export default function FeedPage() {
       setHasMore(data.has_more);
       setTotal(data.total);
     } catch {
+      if (request !== generation.current) return;
       setError("Couldn't load more. Please try again.");
     } finally {
-      setLoadingMore(false);
+      if (request === generation.current) setLoadingMore(false);
     }
   }
 
   // ── Silent poll — picks up stories newly finished by the pipeline ────────────
   const silentPoll = useCallback(async () => {
-    if (searchMode) return;
+    if (searchMode || loading) return;
+    const request = generation.current;
     try {
-      const params: Record<string, string> = { lang, limit: "1", offset: "0" };
+      const params: Record<string, string> = { lang, limit: String(PAGE_SIZE), offset: "0" };
       if (category !== "all") params.category = category;
       const res = await client.get("/feed", { params });
-      const latestTotal: number = res.data.total;
-      if (latestTotal > total && total > 0) {
-        setNewCount(latestTotal - total);
+      if (request !== generation.current) return;
+      const changed = res.data.stories.some((item: StoryPreview, index: number) => {
+        const previous = stories[index];
+        return item.id !== previous?.id || item.published_at !== previous.published_at ||
+          item.summary !== previous.summary;
+      });
+      if (changed || res.data.total !== total) {
+        if (window.scrollY < 80 && offset <= PAGE_SIZE) fetchFeed(true);
+        else setNewCount(Math.max(1, res.data.total - total));
       }
     } catch {
       // silent — don't disrupt the user
     }
-  }, [lang, category, searchMode, total]);
+  }, [lang, category, searchMode, total, stories, loading, offset, fetchFeed]);
 
   // ── Effects ──────────────────────────────────────────────────────────────────
   useEffect(() => {
-    fetchFeed(true);
+    if (searchMode && searchQuery) handleSearch(searchQuery);
+    else fetchFeed(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lang, category]);
 
@@ -120,11 +137,14 @@ export default function FeedPage() {
     if (!query) { fetchFeed(true); return; }
     setLoading(true);
     setError(null);
+    const request = ++generation.current;
+    setLoadingMore(false);
     setSearchMode(true);
     setSearchQuery(query);
     setNewCount(0);
     try {
       const res = await client.get("/search", { params: { q: query, lang } });
+      if (request !== generation.current) return;
       const mapped: StoryPreview[] = res.data.results.map((r: Record<string, unknown>) => ({
         id:           r.id as number,
         title:        (r.title as string) ?? (r.canonical_title as string) ?? "",
@@ -140,9 +160,10 @@ export default function FeedPage() {
       setStories(mapped);
       setHasMore(false);
     } catch {
+      if (request !== generation.current) return;
       setError("Search failed. Please try again.");
     } finally {
-      setLoading(false);
+      if (request === generation.current) setLoading(false);
     }
   }
 
@@ -191,7 +212,7 @@ export default function FeedPage() {
             <button
               key={c.value}
               id={`cat-${c.value}`}
-              onClick={() => setCategory(c.value)}
+              onClick={() => { setSearchMode(false); setCategory(c.value); if (category === c.value) fetchFeed(); }}
               className={`px-3 py-1 rounded-lg text-xs font-semibold transition-all ${
                 category === c.value
                   ? "bg-ocean text-white shadow-sm"
@@ -213,7 +234,7 @@ export default function FeedPage() {
           onClick={() => fetchFeed(true)}
           className="w-full mb-4 py-2.5 rounded-xl bg-ocean/10 border border-ocean/30 text-ocean text-sm font-semibold hover:bg-ocean/20 transition-all flex items-center justify-center gap-2"
         >
-          <ArrowUp size={14} /> {newCount} new {newCount === 1 ? "story" : "stories"} — tap to refresh
+          <ArrowUp size={14} /> Feed updated — tap to refresh
         </button>
       )}
 
@@ -291,7 +312,7 @@ export default function FeedPage() {
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {stories.map((story, idx) => (
-              <SummaryCard
+              <SummaryCard requestedLanguage={lang}
                 key={story.id}
                 story={story}
                 onNavigate={() =>

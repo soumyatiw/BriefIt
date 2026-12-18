@@ -123,9 +123,11 @@ function SourcesChip({ sources }: { sources: ArticleSource[] }) {
 
 export default function SummaryCard({
   story,
+  requestedLanguage,
   onNavigate,
 }: {
   story: StoryPreview;
+  requestedLanguage: string;
   onNavigate?: () => void;
 }) {
   const navigate = useNavigate();
@@ -154,7 +156,10 @@ export default function SummaryCard({
         {story.title}
       </h2>
 
-      <p className="text-sm text-ocean/70 leading-relaxed line-clamp-3 flex-1">
+      {story.language !== requestedLanguage && (
+        <span className="text-xs text-teal">Translation pending · Showing English</span>
+      )}
+      <p lang={story.language} className="text-sm text-ocean/70 leading-relaxed line-clamp-3 flex-1">
         {story.summary || <span className="italic text-teal/60">Summary loading…</span>}
       </p>
 

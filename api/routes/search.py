@@ -4,20 +4,19 @@ GET /search?q=... — Full-text search over story titles.
 - SQLite (local dev): uses the FTS5 virtual table.
 - Universal fallback: plain ILIKE query if neither index exists yet.
 """
-import os
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 
 from api.database import get_db
+from api.timestamps import utc_iso
 from api.models.story import Story, story_articles as sa_table
 from api.models.summary import Summary
 from api.models.article import Article
 
 router = APIRouter(prefix="/search", tags=["search"])
 
-_is_postgres = not os.getenv("DATABASE_URL", "sqlite://").startswith("sqlite")
 
 
 def _enrich_stories(stories: list[Story], lang: str, db: Session) -> list[dict]:
@@ -57,8 +56,8 @@ def _enrich_stories(stories: list[Story], lang: str, db: Session) -> list[dict]:
             "summary":      summary.text if summary else "",
             "language":     summary.language if summary else "en",
             "source_count": len(sources_list),
-            "created_at":   story.created_at.isoformat(),
-            "published_at": latest_pub.isoformat() if latest_pub else story.created_at.isoformat(),
+            "created_at":   utc_iso(story.created_at),
+            "published_at": utc_iso(latest_pub or story.created_at),
             "sources":      sources_list,
         })
     return results
@@ -73,7 +72,7 @@ def search_stories(
     stories: list[Story] = []
     engine_used = "like_fallback"
 
-    if _is_postgres:
+    if db.get_bind().dialect.name == "postgresql":
         # PostgreSQL tsvector search — fast, ranked, handles partial words via plainto_tsquery.
         try:
             rows = db.execute(
@@ -94,7 +93,7 @@ def search_stories(
                 stories = sorted(fetched, key=lambda s: id_order.get(s.id, 999))
                 engine_used = "tsvector"
         except Exception:
-            pass  # index not created yet — fall through to ILIKE
+            db.rollback()  # index not created yet — fall through to ILIKE
     else:
         # SQLite FTS5 search.
         try:

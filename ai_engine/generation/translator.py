@@ -1,8 +1,8 @@
 """
 Translation: English → Hindi / Tamil / Telugu
 
-Uses GoogleTranslator (deep-translator) — instant, free, no API key, no quota.
-Falls back to Groq LLM only if the network is unavailable.
+Uses GoogleTranslator (deep-translator).
+Falls back to Groq LLM if the primary provider fails.
 """
 import logging
 
@@ -22,7 +22,7 @@ def _translate_via_google(texts: list[str], target_lang: str) -> list[str] | Non
     try:
         from deep_translator import GoogleTranslator  # type: ignore[import]
         tgt = GOOGLE_LANG_MAP[target_lang]
-        results = [GoogleTranslator(source="en", target=tgt).translate(t) or t for t in texts]
+        results = [GoogleTranslator(source="en", target=tgt).translate(t) or "" for t in texts]
         logger.info("Google translated %d texts → %s", len(texts), target_lang)
         return results
     except Exception as exc:
@@ -31,7 +31,7 @@ def _translate_via_google(texts: list[str], target_lang: str) -> list[str] | Non
 
 
 def _translate_via_llm(texts: list[str], target_lang: str) -> list[str]:
-    """Last-resort Groq LLM fallback (uses token quota — only when offline)."""
+    """Last-resort Groq LLM fallback (uses token quota — when Google fails)."""
     lang_name = {"hi": "Hindi", "ta": "Tamil", "te": "Telugu"}[target_lang]
     results = []
     for text in texts:
@@ -39,8 +39,8 @@ def _translate_via_llm(texts: list[str], target_lang: str) -> list[str]:
             f"Translate the following English news summary into natural, fluent {lang_name}. "
             f"Return ONLY the translation, nothing else.\n\nEnglish text:\n{text}"
         )
-        out = call_llm(prompt, task="summarize", temperature=0.2, max_tokens=300)
-        results.append(out if out else text)
+        out = call_llm(prompt, task="summarize", temperature=0.2, max_tokens=800)
+        results.append(out or "")
     return results
 
 
@@ -57,7 +57,7 @@ def translate_batch(texts: list[str], target_lang: str) -> list[str]:
     if result is not None:
         return result
 
-    logger.warning("Network unavailable — using LLM fallback for lang=%s", target_lang)
+    logger.warning("Google translation unavailable — using LLM fallback for lang=%s", target_lang)
     return _translate_via_llm(texts, target_lang)
 
 

@@ -18,14 +18,16 @@ export default function LoginPage() {
     setLoading(true);
     try {
       if (mode === "register") {
-        await client.post("/auth/register", { email, password, name });
+        await client.post("/auth/register", { email: email.trim(), password, name });
       }
-      const res = await client.post("/auth/login", { email, password });
+      const res = await client.post("/auth/login", { email: email.trim(), password });
       localStorage.setItem("briefit_token", res.data.access_token);
       navigate("/feed");
     } catch (err: unknown) {
-      const axiosErr = err as { response?: { data?: { detail?: string } } };
-      setError(axiosErr.response?.data?.detail ?? "Something went wrong. Please try again.");
+      const axiosErr = err as { response?: { data?: { detail?: string | { msg: string }[] } } };
+      const detail = axiosErr.response?.data?.detail;
+      setError(Array.isArray(detail) ? detail.map(item => item.msg).join(" ")
+        : detail || "Cannot reach the sign-in service. Please try again shortly.");
     } finally {
       setLoading(false);
     }

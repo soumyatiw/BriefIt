@@ -30,9 +30,10 @@ def parse_feed(source_url: str) -> list[dict]:
                 continue
 
             published_at = None
-            if getattr(entry, "published_parsed", None):
+            parsed = getattr(entry, "published_parsed", None) or getattr(entry, "updated_parsed", None)
+            if parsed:
                 try:
-                    published_at = datetime(*entry.published_parsed[:6])
+                    published_at = datetime(*parsed[:6])
                 except Exception:
                     pass
 

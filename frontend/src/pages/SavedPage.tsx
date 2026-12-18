@@ -1,3 +1,5 @@
+import LanguageToggle from "../components/LanguageToggle";
+import { useLanguage } from "../useLanguage";
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Heart, Bookmark, ArrowLeft, Inbox } from "lucide-react";
@@ -11,15 +13,17 @@ export default function SavedPage() {
   const [tab, setTab]         = useState<Tab>("like");
   const [stories, setStories] = useState<StoryPreview[]>([]);
   const [loading, setLoading] = useState(true);
-  const [lang]                = useState("en");
+  const [lang, setLang]                = useLanguage();
 
   useEffect(() => {
+    let active = true;
     setLoading(true);
     client
       .get("/interactions/stories", { params: { type: tab, lang } })
-      .then((res) => setStories(res.data.stories ?? []))
-      .catch(() => setStories([]))
-      .finally(() => setLoading(false));
+      .then((res) => active && setStories(res.data.stories ?? []))
+      .catch(() => active && setStories([]))
+      .finally(() => active && setLoading(false));
+    return () => { active = false; };
   }, [tab, lang]);
 
   const tabs: { key: Tab; label: string; icon: React.ReactNode; color: string }[] = [
@@ -49,6 +53,8 @@ export default function SavedPage() {
           Back to feed
         </button>
       </header>
+
+      <LanguageToggle value={lang} onChange={setLang} />
 
       {/* Tab bar */}
       <div className="flex gap-2 mb-6">
@@ -128,7 +134,7 @@ export default function SavedPage() {
       {!loading && stories.length > 0 && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {stories.map((story, idx) => (
-            <SummaryCard
+            <SummaryCard requestedLanguage={lang}
               key={story.id}
               story={story}
               onNavigate={() =>

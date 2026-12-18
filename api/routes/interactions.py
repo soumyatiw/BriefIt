@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from pydantic import BaseModel
 
 from api.database import get_db
+from api.timestamps import utc_iso
 from api.models.article import Article
 from api.models.interaction import Interaction
 from api.models.story import Story, story_articles as sa_table
@@ -49,8 +50,8 @@ def _enrich(story: Story, db: Session, lang: str = "en") -> dict:
         "summary":      summary.text if summary else "",
         "language":     summary.language if summary else "en",
         "source_count": len(sources),
-        "created_at":   story.created_at.isoformat(),
-        "published_at": latest_pub.isoformat() if latest_pub else story.created_at.isoformat(),
+        "created_at":   utc_iso(story.created_at),
+        "published_at": utc_iso(latest_pub or story.created_at),
         "sources":      sources,
     }
 

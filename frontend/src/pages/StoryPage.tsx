@@ -1,3 +1,4 @@
+import { useLanguage } from "../useLanguage";
 import { useEffect, useState } from "react";
 import { useParams, useNavigate, useLocation } from "react-router-dom";
 import {
@@ -51,27 +52,34 @@ export default function StoryPage() {
   const currentIndex: number = navState.currentIndex ?? -1;
 
   const [story, setStory]               = useState<StoryDetail | null>(null);
-  const [lang, setLang]                 = useState("en");
+  const [lang, setLang]                 = useLanguage();
   const [simplified, setSimplified]     = useState(false);
   const [liked, setLiked]               = useState(false);
   const [bookmarked, setBookmarked]     = useState(false);
   const [interacting, setInteracting]   = useState(false);
 
+  const [loadFailed, setLoadFailed] = useState(false);
+
   // Load story + current interaction state
   useEffect(() => {
+    let active = true;
+    setLoadFailed(false);
     setStory(null);
     setSimplified(false);
     const storyId = Number(id);
-    client.get(`/stories/${storyId}`).then((res) => setStory(res.data));
+    client.get(`/stories/${storyId}`).then((res) => { if (active) setStory(res.data); })
+      .catch(() => { if (active) setLoadFailed(true); });
 
     // Load existing like/bookmark state for this story
     Promise.all([
       client.get("/interactions", { params: { type: "like" } }),
       client.get("/interactions", { params: { type: "bookmark" } }),
     ]).then(([likeRes, bmRes]) => {
+      if (!active) return;
       setLiked(likeRes.data.story_ids.includes(storyId));
       setBookmarked(bmRes.data.story_ids.includes(storyId));
     }).catch(() => {}); // not logged in — silently ignore
+    return () => { active = false; };
   }, [id]);
 
   // Keyboard navigation
@@ -117,6 +125,12 @@ export default function StoryPage() {
   }
 
   /* ── Skeleton ── */
+  if (loadFailed) return (
+    <div className="p-8 text-center">This story could not be loaded or has expired.
+      <button className="ml-3 underline" onClick={() => navigate("/feed")}>Back to feed</button>
+    </div>
+  );
+
   if (!story) {
     return (
       <div className="max-w-2xl mx-auto px-4 py-8">
@@ -130,7 +144,7 @@ export default function StoryPage() {
     );
   }
 
-  const activeSummary = story.summaries[lang] ?? story.summaries["en"];
+  const activeSummary = story.summaries[lang];
   const displayText   = simplified
     ? (activeSummary?.simplified_text ?? activeSummary?.text)
     : activeSummary?.text;
@@ -214,9 +228,9 @@ export default function StoryPage() {
 
           {/* Controls */}
           <div className="flex flex-wrap items-center gap-3 mb-5">
-            <LanguageToggle value={lang} onChange={setLang} />
+            <LanguageToggle value={lang} onChange={value => { setSimplified(false); setLang(value); }} />
             <button
-              id="simplify-toggle"
+              id="simplify-toggle" disabled={!activeSummary?.simplified_text}
               onClick={() => setSimplified((s) => !s)}
               className={`flex items-center gap-2 px-4 py-2 text-sm rounded-xl border font-semibold transition-all ${
                 simplified

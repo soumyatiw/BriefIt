@@ -36,7 +36,11 @@ def call_llm(
     Standardized, robust wrapper for LLM calls with exponential backoff.
     Never raises — callers must handle a None return.
     """
-    client = _get_client(task)
+    try:
+        client = _get_client(task)
+    except RuntimeError as exc:
+        logger.error("%s", exc)
+        return None
     
     if task == "sentiment":
         model_name = settings.groq_model_sentiment
@@ -50,11 +54,13 @@ def call_llm(
                 messages=[{"role": "user", "content": prompt}],
                 model=model_name,
                 temperature=temperature,
-                max_tokens=max_tokens,
+                max_completion_tokens=max_tokens + 1024 if model_name.startswith("openai/gpt-oss") else max_tokens,
+                **({"reasoning_effort": "low"} if model_name.startswith("openai/gpt-oss") else {}),
                 # Give it a short timeout so we don't hang the pipeline forever
                 timeout=15.0,
             )
-            return chat_completion.choices[0].message.content
+            choice = chat_completion.choices[0]
+            return choice.message.content if choice.finish_reason == "stop" else None
 
         except (APIError, APITimeoutError, APIConnectionError) as e:
             last_error = f"Error code: {getattr(e, 'status_code', 'unknown')} - {e.body if hasattr(e, 'body') else str(e)}"

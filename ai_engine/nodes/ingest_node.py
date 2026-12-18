@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
 from api.database import SessionLocal
 from api.models.source import Source
@@ -11,8 +11,6 @@ from ai_engine.state import PipelineState
 STATIC_SELECTORS: dict[str, dict] = {}
 
 # Hard cap on *new* articles per pipeline run (already-seen URLs don't count).
-# At 60 articles / hr, the summarizer (10 stories/run) stays comfortably within
-# Groq's free-tier rate limits for llama3-8b-8192.
 INGEST_BATCH_LIMIT = 60
 
 
@@ -25,9 +23,11 @@ def ingest_node(state: PipelineState) -> dict:
         existing_urls: set[str] = {row[0] for row in db.query(Article.url).all()}
 
         sources = db.query(Source).all()
+        if not sources:
+            raise RuntimeError("No feeds configured. Run python -m scripts.seed_sources")
+        now = datetime.utcnow()
+        cutoff = now - timedelta(hours=48)
         for source in sources:
-            if len(raw_articles) >= INGEST_BATCH_LIMIT:
-                break
             try:
                 if source.type == "rss":
                     articles = parse_feed(source.url)
@@ -41,23 +41,28 @@ def ingest_node(state: PipelineState) -> dict:
                     continue
 
                 for a in articles:
+                    # Only spend embedding slots on articles eligible for clustering.
+                    if not a.get("published_at") or not cutoff <= a["published_at"] <= now:
+                        continue
+                    if a["url"] in existing_urls:
+                        continue
+                    existing_urls.add(a["url"])
                     a["source_id"] = source.id
+                    raw_articles.append(a)
 
-                # Filter to only genuinely new URLs before applying the batch cap.
-                new_articles = [a for a in articles if a["url"] not in existing_urls]
-                slots_left = INGEST_BATCH_LIMIT - len(raw_articles)
-                raw_articles.extend(new_articles[:slots_left])
                 source.health_status = "ok"
             except Exception as e:
                 errors.append(f"{source.name}: {e}")
                 source.health_status = "error"
             finally:
                 source.last_scraped_at = datetime.utcnow()
+        raw_articles.sort(key=lambda a: a["published_at"], reverse=True)
+        del raw_articles[INGEST_BATCH_LIMIT:]
         db.commit()
     finally:
         db.close()
 
-    print(f"[ingest_node] fetched {len(raw_articles)} genuinely new articles (existing_urls={len(existing_urls)})")
+    print(f"[ingest_node] fetched {len(raw_articles)} genuinely new articles")
     return {
         "raw_articles": raw_articles,
         "run_stats": {"ingested": len(raw_articles), "ingest_errors": errors},

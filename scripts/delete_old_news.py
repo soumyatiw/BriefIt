@@ -1,45 +1,41 @@
-import logging
-from datetime import datetime, timedelta
+"""Expire news relative to the newest valid UTC publication date."""
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session
+
 from api.database import SessionLocal
-from api.models.article import Article
-from api.models.story import Story, story_articles
+from api.models import Article, Interaction, Story, Summary, story_articles as links
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
 
-def main():
-    db = SessionLocal()
-    cutoff_date = datetime.now() - timedelta(days=7)
-    
-    try:
-        # Find IDs of old articles (server-side subquery)
-        old_article_ids_query = db.query(Article.id).filter(Article.published_at < cutoff_date)
-        
-        # 1. Delete links in story_articles for these articles
-        db.execute(story_articles.delete().where(story_articles.c.article_id.in_(old_article_ids_query)))
-        
-        # 2. Delete the articles
-        deleted_articles_count = db.query(Article).filter(Article.published_at < cutoff_date).delete(synchronize_session=False)
-        logger.info(f"Deleted {deleted_articles_count} articles published before {cutoff_date.date()}")
-            
-        # Find IDs of old stories (server-side subquery)
-        old_story_ids_query = db.query(Story.id).filter(Story.created_at < cutoff_date)
-        
-        # 1. Delete links in story_articles for these stories
-        db.execute(story_articles.delete().where(story_articles.c.story_id.in_(old_story_ids_query)))
-        
-        # 2. Delete the stories
-        deleted_stories_count = db.query(Story).filter(Story.created_at < cutoff_date).delete(synchronize_session=False)
-        logger.info(f"Deleted {deleted_stories_count} stories created before {cutoff_date.date()}")
+def prune_news(db: Session) -> tuple[int, int]:
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    latest = db.scalar(select(func.max(Article.published_at)).where(Article.published_at <= now))
+    if latest is None:
+        return 0, 0
 
-        db.commit()
-        logger.info("Cleanup successful.")
-        
-    except Exception as e:
-        db.rollback()
-        logger.error(f"Error during cleanup: {e}")
-    finally:
-        db.close()
+    cutoff = datetime.combine(latest.date() - timedelta(days=14), datetime.min.time())
+    expired = select(Article.id).where(Article.published_at < cutoff)
+    # Keep mixed-age stories and undated members. Remove newly orphaned
+    # stories even if the pipeline only created them this morning.
+    affected = select(links.c.story_id).where(links.c.article_id.in_(expired))
+    retained = select(links.c.story_id).where(~links.c.article_id.in_(expired))
+    obsolete = select(Story.id).where(
+        ~Story.id.in_(retained),
+        Story.id.in_(affected) | (Story.created_at < cutoff),
+    )
+    ids = list(db.scalars(obsolete))
+    if ids:
+        for model in (Interaction, Summary):
+            db.execute(delete(model).where(model.story_id.in_(ids)))
+    db.execute(delete(links).where(links.c.article_id.in_(expired)))
+    result = db.execute(delete(Article).where(Article.published_at < cutoff))
+    if ids:
+        db.execute(delete(Story).where(Story.id.in_(ids)))
+    return result.rowcount, len(ids)
+
 
 if __name__ == "__main__":
-    main()
+    with SessionLocal.begin() as session:
+        articles, stories = prune_news(session)
+    print(f"Expired {articles} articles and {stories} stories")

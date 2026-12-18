@@ -1,124 +1,60 @@
-"""
-LangGraph node wrapper for translation.
-
-Reads English summaries from the summaries table, translates them into
-Hindi, Tamil, and Telugu using IndicTrans2, and writes new Summary rows per
-language. Stories that already have all three language rows are skipped, so
-re-running is safe and free.
-
-Design note: this node reads from the DB rather than from LangGraph state
-because summarize_node writes directly to the DB (not to state). All nodes
-in this pipeline follow the same DB-centric pattern for exactly this reason.
-"""
+"""Repair missing or mislabeled translations independently, newest stories first."""
 import logging
+import re
 
-from sqlalchemy.orm import Session
+from sqlalchemy import func
 
-from api.database import SessionLocal
-from api.models.summary import Summary
-from ai_engine.generation.translator import translate_batch
+from ai_engine.generation.translator import translate
 from ai_engine.state import PipelineState
+from api.database import SessionLocal
+from api.models import Article, Summary, story_articles
 
-logger = logging.getLogger("briefit.translate_node")
+logger = logging.getLogger(__name__)
+SCRIPTS = {"hi": r"[\u0900-\u097f]", "ta": r"[\u0b80-\u0bff]", "te": r"[\u0c00-\u0c7f]"}
 
-TARGET_LANGS = ["hi", "ta", "te"]
+
+def valid(text, lang):
+    return bool(text and re.search(SCRIPTS[lang], text))
 
 
 def translate_node(state: PipelineState) -> dict:
-    db: Session = SessionLocal()
-    run_stats = dict(state.get("run_stats", {}))
-    translated = 0
-    skipped = 0
-    failed_stories = 0
-
-    try:
-        en_summaries = db.query(Summary).filter(Summary.language == "en").all()
-
-        if not en_summaries:
-            logger.info("translate_node: no English summaries found, nothing to translate")
-            run_stats["translated"] = 0
-            run_stats["translate_skipped"] = 0
-            return {"run_stats": run_stats}
-
-        existing_translations = {
-            (row.story_id, row.language)
-            for row in db.query(Summary.story_id, Summary.language)
-            .filter(Summary.language.in_(TARGET_LANGS))
-            .all()
-        }
-
-        pending = [
-            s for s in en_summaries
-            if all((s.story_id, lang) not in existing_translations for lang in TARGET_LANGS)
-        ]
-
-        logger.info(
-            "translate_node: %d English summaries found, %d already fully translated, %d pending",
-            len(en_summaries),
-            len(en_summaries) - len(pending),
-            len(pending),
-        )
-
-        if not pending:
-            run_stats["translated"] = 0
-            run_stats["translate_skipped"] = len(en_summaries)
-            return {"run_stats": run_stats}
-
-        summaries_text = [s.text for s in pending]
-        simplified_text = [s.simplified_text or "" for s in pending]
-
-        for lang in TARGET_LANGS:
-            logger.info("Translating %d summaries into '%s'...", len(pending), lang)
-
-            translated_summaries = translate_batch(summaries_text, lang)
-            translated_simplified = translate_batch(
-                [t for t in simplified_text if t], lang
-            )
-
-            simplified_iter = iter(translated_simplified)
-
-            for i, en_summary in enumerate(pending):
-                lang_key = (en_summary.story_id, lang)
-                if lang_key in existing_translations:
-                    continue
-
-                translated_main = translated_summaries[i] if i < len(translated_summaries) else None
-                if not translated_main:
-                    logger.warning(
-                        "story_id=%d lang=%s: got empty translation, skipping this lang row",
-                        en_summary.story_id,
-                        lang,
-                    )
-                    failed_stories += 1
-                    continue
-
-                translated_simple = next(simplified_iter, None) if simplified_text[i] else None
-
-                db.add(
-                    Summary(
-                        story_id=en_summary.story_id,
-                        language=lang,
-                        text=translated_main,
-                        simplified_text=translated_simple,
-                    )
-                )
-
-            db.commit()
-            translated += len(pending)
-            logger.info("Committed '%s' translations.", lang)
-
-        skipped = len(en_summaries) - len(pending)
-
-    finally:
-        db.close()
-
-    logger.info(
-        "translate_node complete: translated=%d skipped=%d failed=%d",
-        translated,
-        skipped,
-        failed_stories,
-    )
-    run_stats["translated"] = translated
-    run_stats["translate_skipped"] = skipped
-    run_stats["translate_failed"] = failed_stories
-    return {"run_stats": run_stats}
+    translated = failed = skipped = 0
+    with SessionLocal() as db:
+        dates = (db.query(story_articles.c.story_id, func.max(Article.published_at).label("latest"))
+                 .join(Article, Article.id == story_articles.c.article_id)
+                 .group_by(story_articles.c.story_id).subquery())
+        english = (db.query(Summary.story_id, Summary.text, Summary.simplified_text)
+                   .join(dates, dates.c.story_id == Summary.story_id)
+                   .filter(Summary.language == "en")
+                   .order_by(dates.c.latest.desc().nullslast()).all())
+        existing = {(s.story_id, s.language): s for s in
+                    db.query(Summary.id, Summary.story_id, Summary.language,
+                             Summary.text, Summary.simplified_text)
+                    .filter(Summary.language.in_(SCRIPTS))}
+    for source in english:
+        for lang in SCRIPTS:
+            row = existing.get((source.story_id, lang))
+            main = row.text if row and valid(row.text, lang) else None
+            simple = row.simplified_text if row and valid(row.simplified_text, lang) else None
+            if main and (simple or not source.simplified_text):
+                skipped += 1
+                continue
+            if translated + failed >= 90:
+                break
+            main = main or translate(source.text, lang)
+            if not valid(main, lang):
+                failed += 1
+                logger.warning("Translation unavailable for story %s in %s", source.story_id, lang)
+                continue
+            if source.simplified_text and not simple:
+                simple = translate(source.simplified_text, lang)
+                if not valid(simple, lang):
+                    simple = None
+            with SessionLocal.begin() as db:
+                target = db.get(Summary, row.id) if row else Summary(story_id=source.story_id, language=lang)
+                target.text = main
+                target.simplified_text = simple
+                db.add(target)
+            translated += 1
+    return {"run_stats": {**state.get("run_stats", {}), "translated": translated,
+                          "translate_failed": failed, "translate_skipped": skipped}}

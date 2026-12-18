@@ -4,6 +4,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from api.database import get_db
+from api.timestamps import utc_iso
 from api.models.article import Article
 from api.models.story import Story, story_articles as sa_table
 from api.models.summary import Summary
@@ -50,7 +51,7 @@ def get_story_detail(story_id: int, db: Session = Depends(get_db)):
         "sentiment":       story.sentiment,
         "perspective_note": story.perspective_note,
         "summaries":       summaries_by_lang,
-        "created_at":      story.created_at.isoformat(),
-        "published_at":    latest_pub.isoformat() if latest_pub else story.created_at.isoformat(),
+        "created_at":      utc_iso(story.created_at),
+        "published_at":    utc_iso(latest_pub or story.created_at),
         "sources":         sources,
     }

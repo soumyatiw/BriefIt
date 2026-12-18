@@ -16,7 +16,13 @@ def main():
 
     print("\nPipeline run complete.")
     if final_state:
-        print("Final run_stats:", final_state.get("run_stats"))
+        stats = final_state["run_stats"]
+        print("Final run_stats:", stats)
+        for task in ("summarize", "translate"):
+            if failures := stats.get(f"{task}_failed"):
+                print(f"::warning::{task} failed for {failures} items. Check provider access and quota.")
+                if not stats.get(f"{task}d"):
+                    raise RuntimeError(f"No successful {task} calls. Check provider logs.")
 
 
 if __name__ == "__main__":

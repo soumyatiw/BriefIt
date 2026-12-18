@@ -7,9 +7,10 @@ GET /feed/total — returns the total count of summarized stories for pagination
 """
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from api.database import get_db
+from api.timestamps import utc_iso
 from api.models.article import Article
 from api.models.story import Story, story_articles as sa_table
 from api.models.summary import Summary
@@ -42,15 +43,13 @@ def get_feed_total(
 def get_feed(
     lang: str = Query("en"),
     category: str | None = Query(None),
-    limit: int = Query(PAGE_SIZE, le=50),
+    limit: int = Query(PAGE_SIZE, ge=1, le=50),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     user_id: int | None = Depends(get_current_user_id_optional),
 ):
     if lang not in VALID_LANGS:
         lang = "en"
-
-
 
     # Sort by the most recent article published_at within each story,
     # so truly fresh stories always float to the top of the feed.
@@ -66,35 +65,36 @@ def get_feed(
         db.query(Story)
         .join(Summary, (Summary.story_id == Story.id) & (Summary.language == "en"))
         .outerjoin(latest_article_date, latest_article_date.c.story_id == Story.id)
-        .order_by(latest_article_date.c.latest.desc().nullslast(), Story.created_at.desc())
+        .order_by(latest_article_date.c.latest.desc().nullslast(), Story.created_at.desc(), Story.id.desc())
     )
     if category:
         query = query.filter(Story.category == category)
 
-    total = query.count()
+    total = query.order_by(None).count()
     stories = query.offset(offset).limit(limit).all()
+
+    story_ids = [story.id for story in stories]
+    summaries = {
+        (row.story_id, row.language): row
+        for row in db.query(Summary).filter(
+            Summary.story_id.in_(story_ids), Summary.language.in_({"en", lang})
+        )
+    }
+    articles = {story_id: [] for story_id in story_ids}
+    members = (
+        db.query(sa_table.c.story_id, Article)
+        .join(Article, Article.id == sa_table.c.article_id)
+        .options(joinedload(Article.source))
+        .filter(sa_table.c.story_id.in_(story_ids))
+        .order_by(Article.published_at.desc().nullslast())
+    )
+    for story_id, article in members:
+        articles[story_id].append(article)
 
     results = []
     for story in stories:
-        # Try the requested language first, fall back to English
-        summary = (
-            db.query(Summary)
-            .filter(Summary.story_id == story.id, Summary.language == lang)
-            .first()
-        ) or (
-            db.query(Summary)
-            .filter(Summary.story_id == story.id, Summary.language == "en")
-            .first()
-        )
-
-        # Fetch member articles with their source names for the sources chip
-        member_articles = (
-            db.query(Article)
-            .join(sa_table, sa_table.c.article_id == Article.id)
-            .filter(sa_table.c.story_id == story.id)
-            .order_by(Article.published_at.desc())
-            .all()
-        )
+        summary = summaries.get((story.id, lang)) or summaries.get((story.id, "en"))
+        member_articles = articles[story.id]
         sources_list = [
             {"name": a.source.name, "url": a.url, "title": a.title}
             for a in member_articles
@@ -111,8 +111,8 @@ def get_feed(
             "summary":      summary.text if summary else "",
             "language":     summary.language if summary else lang,
             "source_count": len(sources_list),
-            "created_at":   story.created_at.isoformat(),
-            "published_at": latest_pub.isoformat() if latest_pub else story.created_at.isoformat(),
+            "created_at":   utc_iso(story.created_at),
+            "published_at": utc_iso(latest_pub or story.created_at),
             "sources":      sources_list,
         })
 

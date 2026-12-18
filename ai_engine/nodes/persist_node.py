@@ -1,8 +1,11 @@
+"""Expire news after the pipeline has committed fresh stories and summaries."""
 from ai_engine.state import PipelineState
+from api.database import SessionLocal
+from scripts.delete_old_news import prune_news
 
 
 def persist_node(state: PipelineState) -> dict:
-    # Article rows are written in embed_node; Story rows are written in
-    # dedup_cluster_node. This node is the write point for Summary rows
-    # starting Day 9 — intentional no-op today, not dead code.
-    return {"run_stats": state.get("run_stats", {})}
+    with SessionLocal.begin() as db:
+        articles, stories = prune_news(db)
+    return {"run_stats": {**state.get("run_stats", {}), "expired_articles": articles,
+                          "expired_stories": stories}}

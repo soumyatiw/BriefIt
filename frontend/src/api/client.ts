@@ -17,7 +17,8 @@ client.interceptors.request.use((config) => {
 client.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401) {
+    if (error.response?.status === 401 && !error.config?.url?.startsWith("/auth/")
+        && error.config?.headers?.Authorization === `Bearer ${localStorage.getItem("briefit_token")}`) {
       localStorage.removeItem("briefit_token");
       window.location.href = "/login";
     }

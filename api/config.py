@@ -20,9 +20,9 @@ class Settings(BaseSettings):
 
     # Day 7+ (sentiment / summarization) — empty string is fine until then
     groq_api_key_sentiment: str = ""
-    groq_model_sentiment: str = "llama-3.1-8b-instant"
+    groq_model_sentiment: str = "openai/gpt-oss-20b"
     groq_api_key_summarize: str = ""
-    groq_model_summarize: str = "llama-3.1-8b-instant"
+    groq_model_summarize: str = "openai/gpt-oss-20b"
     openai_api_key: str = ""
 
     model_config = SettingsConfigDict(env_file=".env")
