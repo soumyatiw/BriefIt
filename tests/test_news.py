@@ -13,6 +13,10 @@ from api.main import app
 from api.models import Article, Interaction, Source, Story, Summary, User, story_articles
 from ai_engine.nodes import summarize_node as generation, translate_node as translation
 from scripts.delete_old_news import prune_news
+from ai_engine.generation.briefs import parse_brief
+from ai_engine.ingestion.article_text import extract_body, read_article
+
+PARAGRAPH = " ".join(["An example sentence with ten words describing the story here."] * 16)
 
 
 class NewsTests(unittest.TestCase):
@@ -39,7 +43,7 @@ class NewsTests(unittest.TestCase):
 
     def story(self, db, key, date):
         db.add(Article(id=key, title="News", source_id=1, url=str(key),
-                       published_at=date, clean_text="A public library opened today."))
+                       published_at=date, clean_text=PARAGRAPH))
         db.add(Story(id=key, canonical_title="Library", created_at=datetime(2020, 1, 1)))
         db.flush()
         db.execute(story_articles.insert().values(story_id=key, article_id=key))
@@ -82,20 +86,36 @@ class NewsTests(unittest.TestCase):
             self.assertEqual(db.query(Interaction).count(), 0)
             self.assertEqual(db.query(Summary).count(), 0)
 
+    def test_source_extraction(self):
+        html = b'<script type="application/ld+json">{"@graph":[{"articleBody":"Full story"}]}</script>'
+        self.assertEqual(extract_body(html), "Full story")
+        self.assertEqual(extract_body(b"<amp-story-page>Offer details</amp-story-page>"
+                                      b"<amp-story-page>Related Stories</amp-story-page>"), "Offer details")
+        with patch("ai_engine.ingestion.article_text.requests.get") as get:
+            self.assertEqual(read_article("https://localhost/admin", "rss"), "rss")
+            get.assert_not_called()
+
+    def test_paragraph_validation(self):
+        source = ["The city library opened on Saturday."]
+        sentence = {"evidence": "The city library opened", "en": "word " * 15, "hi": "आज", "ta": "இன்று", "te": "నేడు"}
+        self.assertEqual(parse_brief({"sentences": [sentence] * 9}, source), {})
+        self.assertEqual(len(parse_brief({"sentences": [sentence] * 10}, source)["en"].split()), 150)
+        self.assertEqual(parse_brief({"sentences": [sentence] * 10}, ["No matching evidence"]), {})
+
     def test_hourly_budget(self):
         with self.sessions.begin() as db:
             for key in range(1, 22):
                 self.story(db, key, datetime(2025, 2, key))
         def generate(batch):
-            return {key: {"en": "Today", "hi": "आज", "ta": "இன்று", "te": "నేడు",
+            return {key: {"en": PARAGRAPH, "hi": "आज", "ta": "இன்று", "te": "నేడు",
                           "sentiment": "Positive", "simple_hi": "आज"} for key in batch}
         with patch.object(generation, "SessionLocal", self.sessions), patch.object(
             generation, "REQUEST_INTERVAL", 0
         ), patch.object(generation, "generate_briefs", side_effect=generate) as calls:
             stats = generation.summarize_node({})["run_stats"]
             self.assertEqual(calls.call_count, 4)
-            self.assertEqual(stats["summarized"], 20)
-            self.assertEqual(stats["translated"], 60)
+            self.assertEqual(stats["summarized"], 4)
+            self.assertEqual(stats["translated"], 12)
         self.assertEqual(self.client.get("/stories/21").json()["summaries"]["hi"]["simplified_text"], "आज")
 
     def test_feed_and_partial_translation(self):
@@ -108,14 +128,15 @@ class NewsTests(unittest.TestCase):
         with patch.object(generation, "SessionLocal", self.sessions), patch.object(
             generation, "REQUEST_INTERVAL", 0
         ), patch.object(
-            generation, "generate_briefs", side_effect=[{}, {1: {"en": "Today"}}]
+            generation, "generate_briefs", side_effect=[{}, {1: {"en": PARAGRAPH}}, {}]
         ):
+            generation.summarize_node({})
+            self.assertEqual(self.client.get("/feed").json()["stories"][0]["id"], 2)
             generation.summarize_node({})
             first = self.client.get("/feed").json()["stories"][0]
             self.assertEqual(first["id"], 1)
             self.assertEqual(first["published_at"], "2025-02-20T00:00:00+00:00")
-            self.assertTrue(first["summary"].startswith("Source excerpt"))
-            generation.summarize_node({})
+            self.assertEqual(first["summary"], PARAGRAPH)
         values = {"hi": "आज", "ta": "இன்று", "te": "నేడు"}
         with patch.object(translation, "SessionLocal", self.sessions), patch.object(
             translation, "translate", side_effect=lambda text, lang: values[lang]

@@ -4,7 +4,8 @@ import time
 
 from sqlalchemy import func
 
-from ai_engine.generation.briefs import generate_briefs
+from ai_engine.generation.briefs import generate_briefs, MIN_WORDS
+from ai_engine.ingestion.article_text import read_article
 from ai_engine.nodes.translate_node import SCRIPTS, valid
 from ai_engine.state import PipelineState
 from ai_engine.understanding.classifier import classify_category
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 EXCERPT = "Source excerpt: "
 # Four calls per hourly run = 96 calls/day. Allow the token bucket to refill.
 REQUEST_INTERVAL = 62
-BATCH_SIZE = 5
+BATCH_SIZE = 1
 MAX_BATCHES = 4
 
 
@@ -26,23 +27,33 @@ def summarize_node(state: PipelineState) -> dict:
         latest = (db.query(story_articles.c.story_id, func.max(Article.published_at).label("date"))
                   .join(Article, Article.id == story_articles.c.article_id)
                   .group_by(story_articles.c.story_id).subquery())
-        finished = (db.query(Summary.story_id)
-                    .filter(Summary.language.in_(["en", *SCRIPTS]), ~Summary.text.startswith(EXCERPT))
-                    .group_by(Summary.story_id)
-                    .having(func.count(func.distinct(Summary.language)) == 4))
+        # Legacy one-line summaries must be eligible for regeneration.
+        finished = {key for key, text in db.query(Summary.story_id, Summary.text)
+                    .filter(Summary.language == "en")
+                    if not text.startswith(EXCERPT) and len(text.split()) >= MIN_WORDS}
         ids = [row.story_id for row in db.query(latest.c.story_id)
                .filter(~latest.c.story_id.in_(finished))
                .order_by(latest.c.date.desc().nullslast(), latest.c.story_id.desc())
-               .limit(BATCH_SIZE * MAX_BATCHES)]
+               .limit(3 * BATCH_SIZE * MAX_BATCHES)]
         snippets = {key: [] for key in ids}
-        members = (db.query(story_articles.c.story_id, Article.title, Article.clean_text)
+        members = (db.query(story_articles.c.story_id, Article.title, Article.clean_text, Article.url)
                    .join(Article, Article.id == story_articles.c.article_id)
                    .filter(story_articles.c.story_id.in_(ids))
                    .order_by(Article.published_at.desc().nullslast()))
-        for key, title, content in members:
+        for key, title, content, url in members:
             if len(snippets[key]) < 2:
-                snippets[key].append(f"{title[:150]}. {(content or '')[:350]}")
+                snippets[key].append((title, content or "", url))
 
+    ids = []
+    for key, sources in snippets.items():
+        limit = 4400 // max(1, len(sources))
+        texts = [read_article(url, content)[:limit] for _, content, url in sources]
+        if sum(len(t.split()) for t in texts) < 100:
+            continue
+        snippets[key] = [f"{source[0]}\n{text}" for source, text in zip(sources, texts)]
+        ids.append(key)
+        if len(ids) == BATCH_SIZE * MAX_BATCHES:
+            break
     available = True
     for start in range(0, len(ids), BATCH_SIZE):
         keys = ids[start:start + BATCH_SIZE]
@@ -51,17 +62,15 @@ def summarize_node(state: PipelineState) -> dict:
         briefs = generate_briefs({key: snippets[key] for key in keys}) if available else {}
         if not briefs:
             available = False
-            logger.warning("No generated briefs. Publishing excerpts until the next run.")
+            logger.warning("No provider response. Deferring remaining stories.")
         with SessionLocal.begin() as db:
             for key in keys:
                 story = db.get(Story, key)
                 story.category = classify_category(story.canonical_title, " ".join(snippets[key]))
                 brief = briefs.get(key, {})
                 previous = db.query(Summary).filter_by(story_id=key, language="en").first()
-                if not brief.get("en"):
+                if len(brief.get("en", "").split()) < MIN_WORDS:
                     failed += 1
-                    if not previous:
-                        db.add(Summary(story_id=key, language="en", text=EXCERPT + snippets[key][0]))
                     continue
                 if brief.get("sentiment") in {"Positive", "Neutral", "Negative"}:
                     story.sentiment = brief["sentiment"]
