@@ -4,7 +4,7 @@ import re
 
 from sqlalchemy import func
 
-from ai_engine.generation.translator import translate
+from ai_engine.generation.translator import _translate_via_google
 from ai_engine.state import PipelineState
 from api.database import SessionLocal
 from api.models import Article, Summary, story_articles
@@ -17,8 +17,15 @@ def valid(text, lang):
     return bool(text and re.search(SCRIPTS[lang], text))
 
 
+def translate(text, lang):
+    # The hourly Groq budget is reserved for multilingual brief generation.
+    result = _translate_via_google([text], lang)
+    return result[0] if result else None
+
+
 def translate_node(state: PipelineState) -> dict:
-    translated = failed = skipped = 0
+    translated = state.get("run_stats", {}).get("translated", 0)
+    failed = skipped = 0
     with SessionLocal() as db:
         dates = (db.query(story_articles.c.story_id, func.max(Article.published_at).label("latest"))
                  .join(Article, Article.id == story_articles.c.article_id)
@@ -36,10 +43,10 @@ def translate_node(state: PipelineState) -> dict:
             row = existing.get((source.story_id, lang))
             main = row.text if row and valid(row.text, lang) else None
             simple = row.simplified_text if row and valid(row.simplified_text, lang) else None
-            if main and (simple or not source.simplified_text):
+            if main:
                 skipped += 1
                 continue
-            if translated + failed >= 90:
+            if failed >= 3 or translated + failed >= 90:
                 break
             main = main or translate(source.text, lang)
             if not valid(main, lang):

@@ -21,7 +21,7 @@ def _get_client(task: str) -> Groq:
             raise RuntimeError(
                 f"GROQ_API_KEY for task '{task}' is not set. Check your .env file."
             )
-        _clients[task] = Groq(api_key=api_key)
+        _clients[task] = Groq(api_key=api_key, max_retries=0)
     return _clients[task]
 
 
@@ -30,7 +30,8 @@ def call_llm(
     task: str = "sentiment",
     temperature: float = 0.2, 
     max_tokens: int = 500, 
-    max_retries: int = 3
+    max_retries: int = 3,
+    json_mode: bool = False
 ) -> str | None:
     """
     Standardized, robust wrapper for LLM calls with exponential backoff.
@@ -57,7 +58,8 @@ def call_llm(
                 max_completion_tokens=max_tokens + 1024 if model_name.startswith("openai/gpt-oss") else max_tokens,
                 **({"reasoning_effort": "low"} if model_name.startswith("openai/gpt-oss") else {}),
                 # Give it a short timeout so we don't hang the pipeline forever
-                timeout=15.0,
+                timeout=90.0 if json_mode else 15.0,
+                **({"response_format": {"type": "json_object"}} if json_mode else {}),
             )
             choice = chat_completion.choices[0]
             return choice.message.content if choice.finish_reason == "stop" else None
@@ -65,6 +67,8 @@ def call_llm(
         except (APIError, APITimeoutError, APIConnectionError) as e:
             last_error = f"Error code: {getattr(e, 'status_code', 'unknown')} - {e.body if hasattr(e, 'body') else str(e)}"
             logger.warning("LLM API error on attempt %d: %s", attempt, last_error)
+            if getattr(e, "status_code", None) in {400, 401, 403, 404, 429}:
+                return None
             if attempt < max_retries:
                 # Exponential backoff: 2s, 4s, 8s...
                 sleep_time = 2**attempt

@@ -82,6 +82,22 @@ class NewsTests(unittest.TestCase):
             self.assertEqual(db.query(Interaction).count(), 0)
             self.assertEqual(db.query(Summary).count(), 0)
 
+    def test_hourly_budget(self):
+        with self.sessions.begin() as db:
+            for key in range(1, 22):
+                self.story(db, key, datetime(2025, 2, key))
+        def generate(batch):
+            return {key: {"en": "Today", "hi": "आज", "ta": "இன்று", "te": "నేడు",
+                          "sentiment": "Positive", "simple_hi": "आज"} for key in batch}
+        with patch.object(generation, "SessionLocal", self.sessions), patch.object(
+            generation, "REQUEST_INTERVAL", 0
+        ), patch.object(generation, "generate_briefs", side_effect=generate) as calls:
+            stats = generation.summarize_node({})["run_stats"]
+            self.assertEqual(calls.call_count, 4)
+            self.assertEqual(stats["summarized"], 20)
+            self.assertEqual(stats["translated"], 60)
+        self.assertEqual(self.client.get("/stories/21").json()["summaries"]["hi"]["simplified_text"], "आज")
+
     def test_feed_and_partial_translation(self):
         with self.sessions.begin() as db:
             self.story(db, 1, datetime(2025, 2, 20))
@@ -91,8 +107,8 @@ class NewsTests(unittest.TestCase):
             db.add(Summary(story_id=2, language="ta", text="Yesterday"))
         with patch.object(generation, "SessionLocal", self.sessions), patch.object(
             generation, "REQUEST_INTERVAL", 0
-        ), patch.object(generation, "summarize", side_effect=[None, "Today"]), patch.object(
-            generation, "simplify", return_value=None
+        ), patch.object(
+            generation, "generate_briefs", side_effect=[{}, {1: {"en": "Today"}}]
         ):
             generation.summarize_node({})
             first = self.client.get("/feed").json()["stories"][0]

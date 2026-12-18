@@ -1,111 +1,81 @@
+"""Publish fresh stories in bounded multilingual batches."""
 import logging
 import time
 
 from sqlalchemy import func
-from sqlalchemy.orm import Session
 
-from api.database import SessionLocal
-from api.models.story import Story, story_articles
-from api.models.article import Article
-from api.models.summary import Summary
-from ai_engine.generation.summarizer import summarize, simplify, MAX_SNIPPET_CHARS
+from ai_engine.generation.briefs import generate_briefs
+from ai_engine.nodes.translate_node import SCRIPTS, valid
 from ai_engine.state import PipelineState
+from ai_engine.understanding.classifier import classify_category
+from api.database import SessionLocal
+from api.models import Article, Story, Summary, story_articles
 
-logger = logging.getLogger("briefit.summarize_node")
-
+logger = logging.getLogger(__name__)
 EXCERPT = "Source excerpt: "
-REQUEST_INTERVAL = 3.0          # seconds between Groq calls — stays within free-tier rate limit
-MAX_CONSECUTIVE_FAILURES = 3    # stop early if quota is clearly exhausted
-BATCH_SIZE = 20                 # stories to summarize per pipeline run (≈40 LLM calls/hr)
+# Four calls per hourly run = 96 calls/day. Allow the token bucket to refill.
+REQUEST_INTERVAL = 62
+BATCH_SIZE = 5
+MAX_BATCHES = 4
 
 
 def summarize_node(state: PipelineState) -> dict:
-    db: Session = SessionLocal()
-    run_stats = dict(state.get("run_stats", {}))
-    summarized = 0
-    failed = 0
-    consecutive_failures = 0
+    stats = dict(state.get("run_stats", {}))
+    summarized = failed = translated = 0
+    with SessionLocal() as db:
+        latest = (db.query(story_articles.c.story_id, func.max(Article.published_at).label("date"))
+                  .join(Article, Article.id == story_articles.c.article_id)
+                  .group_by(story_articles.c.story_id).subquery())
+        finished = (db.query(Summary.story_id)
+                    .filter(Summary.language.in_(["en", *SCRIPTS]), ~Summary.text.startswith(EXCERPT))
+                    .group_by(Summary.story_id)
+                    .having(func.count(func.distinct(Summary.language)) == 4))
+        ids = [row.story_id for row in db.query(latest.c.story_id)
+               .filter(~latest.c.story_id.in_(finished))
+               .order_by(latest.c.date.desc().nullslast(), latest.c.story_id.desc())
+               .limit(BATCH_SIZE * MAX_BATCHES)]
+        snippets = {key: [] for key in ids}
+        members = (db.query(story_articles.c.story_id, Article.title, Article.clean_text)
+                   .join(Article, Article.id == story_articles.c.article_id)
+                   .filter(story_articles.c.story_id.in_(ids))
+                   .order_by(Article.published_at.desc().nullslast()))
+        for key, title, content in members:
+            if len(snippets[key]) < 2:
+                snippets[key].append(f"{title[:150]}. {(content or '')[:350]}")
 
-    try:
-        stories_with_en_summary = {
-            row[0]
-            for row in db.query(Summary.story_id).filter(Summary.language == "en", ~Summary.text.startswith(EXCERPT)).all()
-        }
-
-        # Order by the most recent article date so newest news is always summarized first.
-        latest_pub_subq = (
-            db.query(story_articles.c.story_id,
-                     func.max(Article.published_at).label("latest"))
-            .join(Article, Article.id == story_articles.c.article_id)
-            .group_by(story_articles.c.story_id)
-            .subquery()
-        )
-        pending = (
-            db.query(Story)
-            .join(latest_pub_subq, latest_pub_subq.c.story_id == Story.id)
-            .filter(Story.id.notin_(stories_with_en_summary))
-            .order_by(latest_pub_subq.c.latest.desc().nullslast())
-            .limit(BATCH_SIZE)
-            .all()
-        )
-
-        logger.info(
-            "summarize_node: %d already done, %d pending, processing %d this run",
-            len(stories_with_en_summary),
-            db.query(Story).count() - len(stories_with_en_summary),
-            len(pending),
-        )
-
-        for story in pending:
-            member_ids = [
-                row[0]
-                for row in db.query(story_articles.c.article_id)
-                .filter(story_articles.c.story_id == story.id)
-                .all()
-            ]
-            members = db.query(Article).filter(Article.id.in_(member_ids)).order_by(Article.published_at.desc().nullslast()).all()
-            snippets = [
-                f"{a.title}. {(a.clean_text or '')[:MAX_SNIPPET_CHARS]}" for a in members
-            ]
-            if not snippets:
-                logger.warning("story_id=%d has no article snippets, skipping", story.id)
-                continue
-
-            previous = db.query(Summary).filter_by(story_id=story.id, language="en").first()
-            summary_text = None
-            simplified_text = None
-            if consecutive_failures < MAX_CONSECUTIVE_FAILURES:
-                summary_text = summarize(snippets)
-                time.sleep(REQUEST_INTERVAL)
-
-            if not summary_text:
-                failed += 1
-                consecutive_failures += 1
-                if previous:
+    available = True
+    for start in range(0, len(ids), BATCH_SIZE):
+        keys = ids[start:start + BATCH_SIZE]
+        if start and available:
+            time.sleep(REQUEST_INTERVAL)
+        briefs = generate_briefs({key: snippets[key] for key in keys}) if available else {}
+        if not briefs:
+            available = False
+            logger.warning("No generated briefs. Publishing excerpts until the next run.")
+        with SessionLocal.begin() as db:
+            for key in keys:
+                story = db.get(Story, key)
+                story.category = classify_category(story.canonical_title, " ".join(snippets[key]))
+                brief = briefs.get(key, {})
+                previous = db.query(Summary).filter_by(story_id=key, language="en").first()
+                if not brief.get("en"):
+                    failed += 1
+                    if not previous:
+                        db.add(Summary(story_id=key, language="en", text=EXCERPT + snippets[key][0]))
                     continue
-                summary_text = EXCERPT + (members[0].clean_text or members[0].title)[:500]
-            else:
-                consecutive_failures = 0
-                simplified_text = simplify(summary_text)
-                time.sleep(REQUEST_INTERVAL)
+                if brief.get("sentiment") in {"Positive", "Neutral", "Negative"}:
+                    story.sentiment = brief["sentiment"]
+                story.perspective_note = brief.get("perspective") or None
+                if previous:
+                    db.query(Summary).filter_by(story_id=key).delete()
+                db.add(Summary(story_id=key, language="en", text=brief["en"],
+                               simplified_text=brief.get("simple") or None))
                 summarized += 1
-
-            if previous:
-                # A generated summary replaces the excerpt and its translations.
-                db.query(Summary).filter(Summary.story_id == story.id,
-                                         Summary.language != "en").delete()
-                previous.text = summary_text
-                previous.simplified_text = simplified_text
-            else:
-                db.add(Summary(story_id=story.id, language="en", text=summary_text,
-                               simplified_text=simplified_text))
-            db.commit()
-            logger.info("story_id=%d summarized (%d words)", story.id, len(summary_text.split()))
-
-    finally:
-        db.close()
-
-    logger.info("summarize_node done: summarized=%d failed=%d", summarized, failed)
-    run_stats["summarized"] = summarized
-    run_stats["summarize_failed"] = failed
-    return {"run_stats": run_stats}
+                for lang in SCRIPTS:
+                    if valid(brief.get(lang), lang):
+                        simple = brief.get(f"simple_{lang}")
+                        db.add(Summary(story_id=key, language=lang, text=brief[lang],
+                                       simplified_text=simple if valid(simple, lang) else None))
+                        translated += 1
+    return {"run_stats": {**stats, "summarized": summarized, "summarize_failed": failed,
+                          "translated": translated}}
